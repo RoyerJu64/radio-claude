@@ -1,16 +1,17 @@
 # Talkie ↔ Claude
 
-Parle dans un talkie-walkie, Claude répond dans le talkie.
+Talk into a walkie-talkie, and Claude answers back over the air.
 
-```
-Talkie A (main) ~~ondes 70 cm~~> Talkie B + câble APRS-K1 PRO (USB-C) --> PC
-PC : VAD --> Whisper --> Claude --> Piper --> câble (PTT auto) --> B ~~ondes~~> A
-```
+<p align="center">
+  <img src="docs/concept.svg" alt="You ask a question into handheld radio A. Radio B, plugged into a PC, receives it. The PC detects the end of the message, transcribes it with Whisper, asks Claude, speaks the reply with Piper and transmits it back through radio B to radio A, about 3.5 seconds after you stop talking." width="100%">
+</p>
 
-## Matériel
+A second radio sits next to the PC and listens. When you release push-to-talk, the PC transcribes what you said, sends it to Claude, turns the reply into speech and transmits it back, with a start beep and a roger beep. Everything runs locally except Claude. The voice pipeline is in French (Whisper language, Piper voice and system prompt).
 
-- Deux talkies Baofeng à prise accessoire K1 (2 broches) : A dans la main, B relié au PC.
-- Un câble BTECH APRS-K1 PRO sur B, branché en USB-C au PC. Il fait émettre B dès qu'il reçoit du son : pas de VOX sur la radio.
+## Hardware
+
+- Two Baofeng radios with a K1 (Kenwood 2-pin) accessory jack: A in your hand, B connected to the PC.
+- A BTECH APRS-K1 PRO cable on B, plugged into the PC over USB-C. It shows up as a USB sound card and keys B as soon as it receives audio, so the radio's VOX stays off.
 
 ## Installation
 
@@ -20,39 +21,43 @@ pip install -r requirements.txt
 python -m piper.download_voices --download-dir voices fr_FR-siwis-medium
 ```
 
-Pour Claude, deux possibilités :
-- **Abonnement Claude** (Pro/Max) : il suffit que Claude Code (`claude`) soit installé et connecté. Le script passe par `claude -p` ; compter environ 2 s par réponse.
-- **Clé API** : `export ANTHROPIC_API_KEY=sk-ant-...` (crédits prépayés sur console.anthropic.com). Un peu plus rapide, et l'effort est réglé directement.
+Two ways to reach Claude:
+- **Claude subscription** (Pro/Max): just have Claude Code (`claude`) installed and logged in. The script calls `claude -p`; expect about 2 s per answer.
+- **API key**: `export ANTHROPIC_API_KEY=sk-ant-...` (prepaid credits on console.anthropic.com). A bit faster, and the effort level is set directly.
 
-Sur GPU NVIDIA, faster-whisper demande cuBLAS et cuDNN pour CUDA 12. Sous Linux, le plus simple : `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`, le script les charge tout seul. Sans GPU, il passe sur `small` en CPU.
+On an NVIDIA GPU, faster-whisper needs cuBLAS and cuDNN for CUDA 12. On Linux, the easiest way is `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`; the script loads them by itself. Without a GPU, it falls back to the `small` model on CPU.
 
-## Mise en route
+## Getting started
 
-1. **Radios** : A et B sur la même fréquence simplex 70 cm, bande étroite, CTCSS/DCS désactivés. B : squelch 3-4, VOX désactivé, bips désactivés.
-2. **Périphériques** : `python radio_claude.py --list-devices`
-3. **Émission** : `python radio_claude.py --test-tx --out-dev <n> --indicatif F4XXX` — A doit dire « Test radio, un, deux, trois ».
-4. **Réception** : `python radio_claude.py --source audio --in-dev <n> --dry` — ta phrase s'affiche.
-   Avec `--no-tx` à la place de `--dry`, Claude répond aussi, en texte seulement.
-5. **Boucle complète** : `python radio_claude.py --in-dev <n> --out-dev <n> --indicatif F4XXX`
+1. **Radios**: A and B on the same 70 cm simplex frequency, narrow band, CTCSS/DCS off. On B: squelch 3-4, VOX off, beeps off.
+2. **Audio devices**: `python radio_claude.py --list-devices`
+3. **Transmit test**: `python radio_claude.py --test-tx --out-dev <n> --indicatif <CALLSIGN>`. Radio A should say "Test radio, un, deux, trois".
+4. **Receive test**: `python radio_claude.py --source audio --in-dev <n> --dry`. Your sentence is printed.
+   Use `--no-tx` instead of `--dry` to also get Claude's answer, as text only.
+5. **Full loop**: `python radio_claude.py --in-dev <n> --out-dev <n> --indicatif <CALLSIGN>`
+
+Safety net: without an explicit `--out-dev`, the script refuses to transmit, since the cable keys the radio on any sound.
 
 ## Options
 
-| Option | Rôle |
+| Option | Purpose |
 |---|---|
-| `--backend api\|claude-code` | forcer le backend Claude (défaut : api si une clé est définie) |
-| `--callsign claude` | ne répond que si le mot est prononcé |
-| `--model claude-sonnet-5-5` | réponses plus fines, un peu plus lentes |
-| `--whisper small` | sans GPU |
-| `--vad`, `--silence-ms`, `--guard` | seuil de parole, fin de message, garde après émission |
-| `--ptt-port COM5` | PTT par la ligne RTS d'un adaptateur série, au lieu du VOX |
-| `--source sdr --freq 446.00625` | réception par RTL-SDR (`rtl_fm`) |
-| `--source fichier --file msg.wav` | rejoue un enregistrement, sans matériel |
-| `--save-audio rx/`, `--tx-wav tx.wav` | enregistre les messages reçus et émis |
-| `--lead-ms`, `--pause-ms`, `--gain` | bip d'amorce (PTT du câble) et niveau d'émission |
-| `--indicatif F4XXX` | indicatif annoncé à la fin de chaque émission |
+| `--backend api\|claude-code` | force the Claude backend (default: api if a key is set) |
+| `--callsign claude` | only answer when this word is spoken |
+| `--model claude-sonnet-5-5` | finer answers, a bit slower |
+| `--whisper small` | without a GPU |
+| `--vad-mode`, `--seuil-db` | speech detection: energy threshold (default) or Silero |
+| `--silence-ms`, `--guard` | end-of-message silence, guard time after transmitting |
+| `--ptt-port COM5` | PTT through the RTS line of a serial adapter |
+| `--source sdr --freq <MHz>` | receive with an RTL-SDR (`rtl_fm`) |
+| `--source fichier --file msg.wav` | replay a recording, no hardware needed |
+| `--save-audio rx/`, `--tx-wav tx.wav` | record received and transmitted messages |
+| `--lead-ms`, `--pause-ms`, `--gain`, `--compression` | start beep (for the cable's PTT) and transmit level |
+| `--vumetre` | live input level and speech detection |
+| `--indicatif <CALLSIGN>` | callsign announced at the end of each transmission |
 
-Chaque échange et ses latences sont ajoutés à `journal.jsonl`.
+Each exchange and its latencies are appended to `journal.jsonl`.
 
-## Réglementation
+## Regulations
 
-Émission en bande radioamateur 70 cm, sous indicatif (`--indicatif`). Les UV-5R ne sont pas conformes PMR446 : ne jamais émettre sur 446 MHz avec.
+Transmit only on the 70 cm amateur band, with a licence and your callsign (`--indicatif`). The UV-5R is not PMR446 compliant: never transmit on 446 MHz with it. Receiving is fine.
