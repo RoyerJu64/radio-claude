@@ -1,0 +1,14 @@
+# Notes privées
+CLAUDE.md
+# Données personnelles : historique des échanges, enregistrements de voix
+journal.jsonl
+rx/
+tx*.wav
+*.wav
+# Modèles téléchargeables (python -m piper.download_voices)
+voices/
+# Environnement
+.venv/
+__pycache__/
+*.pyc
+.env

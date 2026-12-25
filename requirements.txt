@@ -1,0 +1,7 @@
+anthropic>=2.0
+faster-whisper>=1.1      # fournit aussi onnxruntime et le modèle Silero VAD
+piper-tts>=1.3
+sounddevice>=0.4
+numpy>=1.24
+scipy>=1.10              # rééchantillonnage, lecture/écriture WAV
+pyserial>=3.5            # seulement pour --ptt-port
