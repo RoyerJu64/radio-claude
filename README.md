@@ -1,12 +1,12 @@
-# Talkie ↔ Claude
+# radio-bot
 
-Talk into a walkie-talkie, and Claude answers back over the air.
+Talk into a walkie-talkie, and an AI answers back over the air.
 
 <p align="center">
-  <img src="docs/concept.svg" alt="You ask a question into handheld radio A. Radio B, plugged into a PC, receives it. The PC detects the end of the message, transcribes it with Whisper, asks Claude, speaks the reply with Piper and transmits it back through radio B to radio A, about 3.5 seconds after you stop talking." width="100%">
+  <img src="docs/concept.svg" alt="You ask a question into handheld radio A. Radio B, plugged into a PC, receives it. The PC transcribes it with Whisper, waits for the end word « terminé », asks a model hosted by Groq, speaks the reply with Piper and transmits it back through radio B to radio A." width="100%">
 </p>
 
-A second radio sits next to the PC and listens. When you release push-to-talk, the PC transcribes what you said, sends it to Claude, turns the reply into speech and transmits it back, with a start beep and a roger beep. Everything runs locally except Claude. The voice pipeline is in French (Whisper language, Piper voice and system prompt).
+A second radio sits next to the PC and listens. End your message with the word « terminé » ("over"): the PC transcribes what you said, sends it to the model, turns the reply into speech and transmits it back, with a start beep and a roger beep. Everything runs locally except the language model. The voice pipeline is in French (Whisper language, Piper voice and system prompt).
 
 ## Hardware
 
@@ -16,38 +16,44 @@ A second radio sits next to the PC and listens. When you release push-to-talk, t
 ## Installation
 
 ```bash
+git clone https://github.com/RoyerJu64/radio-bot.git && cd radio-bot
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 python -m piper.download_voices --download-dir voices fr_FR-siwis-medium
 ```
 
-Two ways to reach Claude:
-- **Claude subscription** (Pro/Max): just have Claude Code (`claude`) installed and logged in. The script calls `claude -p`; expect about 2 s per answer.
-- **API key**: `export ANTHROPIC_API_KEY=sk-ant-...` (prepaid credits on console.anthropic.com). A bit faster, and the effort level is set directly.
+The answers come from a model hosted by [Groq](https://console.groq.com): create an API key and put `GROQ_API_KEY=gsk_...` in a `.env` file next to the script (ignored by git), or export it. The default model is `openai/gpt-oss-120b`.
 
 On an NVIDIA GPU, faster-whisper needs cuBLAS and cuDNN for CUDA 12. On Linux, the easiest way is `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`; the script loads them by itself. Without a GPU, it falls back to the `small` model on CPU.
 
 ## Getting started
 
 1. **Radios**: A and B on the same 70 cm simplex frequency, narrow band, CTCSS/DCS off. On B: squelch 3-4, VOX off, beeps off.
-2. **Audio devices**: `python radio_claude.py --list-devices`
-3. **Transmit test**: `python radio_claude.py --test-tx --out-dev <n> --indicatif <CALLSIGN>`. Radio A should say "Test radio, un, deux, trois".
-4. **Receive test**: `python radio_claude.py --source audio --in-dev <n> --dry`. Your sentence is printed.
-   Use `--no-tx` instead of `--dry` to also get Claude's answer, as text only.
-5. **Full loop**: `python radio_claude.py --in-dev <n> --out-dev <n> --indicatif <CALLSIGN>`
+2. **Audio devices**: `python radio_bot.py --list-devices`
+3. **Transmit test**: `python radio_bot.py --test-tx --out-dev <n> --indicatif <CALLSIGN>`. Radio A should say "Test radio, un, deux, trois".
+4. **Receive test**: `python radio_bot.py --source audio --in-dev <n> --dry`. Say « terminé » at the end; your sentence is printed.
+   Use `--no-tx` instead of `--dry` to also get the answer, as text only.
+5. **Full loop**: `python radio_bot.py --in-dev <n> --out-dev <n> --indicatif <CALLSIGN>`
 
 Safety net: without an explicit `--out-dev`, the script refuses to transmit, since the cable keys the radio on any sound.
+
+## End word
+
+A message ends with « terminé », not with a pause. If reception is cut by a glitch or you stop to think, the chunks are kept and transcribed together until the end word is heard. If it was missed, just say « terminé » again within 15 s. Without it, nothing is sent to the model and nothing is transmitted.
+
+This does not control the push-to-talk of the cable, which keys the radio on its own when it hears audio.
 
 ## Options
 
 | Option | Purpose |
 |---|---|
-| `--backend api\|claude-code` | force the Claude backend (default: api if a key is set) |
-| `--callsign claude` | only answer when this word is spoken |
-| `--model claude-sonnet-5-5` | finer answers, a bit slower |
+| `--mot-fin "à toi"` | end word (default « terminé »); `--mot-fin ''` goes back to ending on silence |
+| `--attente-fin 15` | drop a message whose end word never came after this many seconds of silence |
+| `--callsign robot` | only answer when this word is spoken |
+| `--model openai/gpt-oss-20b`, `--effort` | another Groq model, reasoning effort (gpt-oss only) |
 | `--whisper small` | without a GPU |
 | `--vad-mode`, `--seuil-db` | speech detection: energy threshold (default) or Silero |
-| `--silence-ms`, `--guard` | end-of-message silence, guard time after transmitting |
+| `--silence-ms`, `--guard` | silence that closes a chunk, guard time after transmitting |
 | `--ptt-port COM5` | PTT through the RTS line of a serial adapter |
 | `--source sdr --freq <MHz>` | receive with an RTL-SDR (`rtl_fm`) |
 | `--source fichier --file msg.wav` | replay a recording, no hardware needed |

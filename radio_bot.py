@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Talkie <-> Claude : réception radio, VAD, Whisper, Claude, Piper, émission VOX.
+"""radio-bot : réception radio, VAD, Whisper, LLM (Groq), Piper, émission.
 
 Chaîne : carte son (ou rtl_fm, ou fichier WAV) -> rééchantillonnage 16 kHz
--> Silero VAD (onnxruntime) -> faster-whisper -> API Claude -> Piper -> carte son.
+-> détection de parole -> faster-whisper -> API Groq -> Piper -> carte son.
+Un message se termine par un mot de fin (« terminé »), pas par un simple silence.
 Demi-duplex : l'écoute est coupée pendant le traitement et l'émission, plus une garde.
 """
 
@@ -43,6 +44,16 @@ def sans_accents(texte: str) -> str:
     """Minuscules sans accents, pour les comparaisons."""
     nfd = unicodedata.normalize("NFD", texte.lower())
     return "".join(c for c in nfd if unicodedata.category(c) != "Mn")
+
+
+def charger_env(chemin: Path) -> None:
+    """Lit un fichier .env (CLE=valeur). Une variable déjà définie garde la priorité."""
+    if not chemin.exists():
+        return
+    for ligne in chemin.read_text(encoding="utf-8").splitlines():
+        cle, egal, valeur = ligne.strip().removeprefix("export ").partition("=")
+        if egal and not cle.startswith("#"):
+            os.environ.setdefault(cle.strip(), valeur.strip().strip("\"'"))
 
 
 def peripherique(valeur: Optional[str]) -> Optional[int | str]:
@@ -284,6 +295,13 @@ class Segment:
     t_detection: float   # instant (monotonic) où la fin de parole a été décidée
 
 
+@dataclass
+class Message:
+    texte: str                   # sans le mot de fin
+    t_detection: float           # celui du dernier morceau
+    mesures: dict[str, float]
+
+
 class Decoupeur:
     """Découpe le flux en messages : début à la première trame de parole,
     fin après `silence_ms` de silence, `avance_ms` d'audio conservés avant le début."""
@@ -335,6 +353,58 @@ class Decoupeur:
             log.debug("Segment trop court ignoré (%.2f s)", len(audio) / SR)
             return None
         return audio
+
+
+# --------------------------------------------------------------------------
+# Mot de fin
+# --------------------------------------------------------------------------
+
+def cle_sonore(mot: str) -> str:
+    """Clé de comparaison qui confond les homophones en -é (terminé, terminée, terminer,
+    terminez), mais pas « termine »."""
+    mot = unicodedata.normalize("NFC", mot.lower())
+    base = re.sub(r"(ées|ée|és|é|er|ez)$", "", mot)
+    return sans_accents(base) + ("É" if base != mot else "")
+
+
+def detacher_fin(texte: str, mot_fin: str) -> tuple[str, bool]:
+    """Retire le mot de fin placé en fin de texte. Renvoie (texte restant, trouvé)."""
+    cible = [cle_sonore(m) for m in re.findall(r"\w+", mot_fin)]
+    trouve = False
+    while cible:
+        mots = list(re.finditer(r"\w+", texte))
+        if [cle_sonore(m.group()) for m in mots[-len(cible):]] != cible:
+            break
+        texte = texte[:mots[-len(cible)].start()].rstrip(" ,;:-")
+        trouve = True
+    return texte, trouve
+
+
+class Assembleur:
+    """Accumule les morceaux d'un message jusqu'au mot de fin. Une coupure (PTT parasite,
+    pause) ne termine donc pas le message. Le temps est compté en trames reçues."""
+
+    def __init__(self, attente_s: float, max_s: float = 60.0) -> None:
+        self.n_attente = round(attente_s * SR / TRAME)
+        self.n_max = int(max_s * SR)
+        self.vider()
+
+    def vider(self) -> None:
+        self.audio = np.zeros(0, np.float32)
+        self.texte = ""
+        self.trames = 0
+
+    def ajouter(self, morceau: np.ndarray) -> np.ndarray:
+        self.audio = np.concatenate([self.audio, morceau])[-self.n_max:]
+        self.trames = 0
+        return self.audio
+
+    def patienter(self) -> bool:
+        """À appeler à chaque trame de silence ; vrai si le mot de fin n'est pas venu à temps."""
+        if not len(self.audio):
+            return False
+        self.trames += 1
+        return self.trames >= self.n_attente
 
 
 # --------------------------------------------------------------------------
@@ -416,7 +486,7 @@ class Transcripteur:
 
 
 # --------------------------------------------------------------------------
-# Claude
+# LLM (Groq)
 # --------------------------------------------------------------------------
 
 SYSTEME = """Tu parles par talkie-walkie. Ta réponse est lue par une synthèse vocale \
@@ -433,121 +503,58 @@ FIN_TERMINE = re.compile(r"terminee?\W*$")
 
 
 class Interlocuteur:
+    """Chat Groq (GROQ_API_KEY), historique glissant en texte seul."""
+
     def __init__(self, modele: str, effort: str, n_echanges: int) -> None:
-        import anthropic
-        self.anthropic = anthropic
-        self.client = anthropic.Anthropic()   # ANTHROPIC_API_KEY ou profil `ant auth login`
-        self.modele, self.effort = modele, effort
-        self.n_messages = 2 * n_echanges
-        # Historique en texte seul : aucun bloc de réflexion n'est rejoué, donc la
-        # fenêtre glissante ne casse rien côté API.
-        self.historique: list[dict] = []
-
-    def repondre(self, texte: str) -> str:
-        a = self.anthropic
-        self.historique.append({"role": "user", "content": texte})
-        messages = self.historique[-(self.n_messages - 1):] if self.n_messages > 1 else self.historique[-1:]
-        try:
-            rep = self.client.messages.create(
-                model=self.modele, max_tokens=1024, system=SYSTEME, messages=messages,
-                output_config={"effort": self.effort})
-        except a.AuthenticationError:
-            self.historique.pop()
-            log.error("Clé API refusée ou absente (ANTHROPIC_API_KEY)")
-            return "Erreur d'authentification avec Claude, terminé."
-        except a.RateLimitError:
-            self.historique.pop()
-            log.error("Limite de débit atteinte")
-            return "Claude est saturé, réessaie dans un instant, terminé."
-        except a.APIStatusError as e:
-            self.historique.pop()
-            log.error("Erreur API %s : %s", e.status_code, e.message)
-            return "Erreur côté Claude, terminé."
-        except a.APIConnectionError as e:
-            self.historique.pop()
-            log.error("Connexion à l'API impossible : %s", e)
-            return "Liaison avec Claude perdue, terminé."
-
-        if rep.stop_reason == "refusal":
-            self.historique.pop()
-            log.warning("Refus : %s", rep.stop_details)
-            return "Je ne peux pas répondre à ça, terminé."
-        brut = "".join(b.text for b in rep.content if b.type == "text")
-        reponse = nettoyer_reponse(brut)
-        self.historique.append({"role": "assistant", "content": reponse})
-        self.historique = self.historique[-self.n_messages:]
-        log.debug("Jetons : entrée %d, sortie %d", rep.usage.input_tokens, rep.usage.output_tokens)
-        return reponse
-
-class InterlocuteurClaudeCode:
-    """Passe par `claude -p` (Claude Code) : utilise l'abonnement, sans clé API.
-
-    Chaque appel est un nouveau processus sans mémoire : l'historique est renvoyé
-    dans le prompt. Aucun outil, aucun MCP, aucune commande ; exécuté dans un
-    dossier vide pour ne pas charger de CLAUDE.md. Environ 1 s de surcoût au
-    démarrage du CLI par rapport à l'API directe.
-    """
-
-    def __init__(self, modele: str, effort: str, n_echanges: int, delai_s: float = 60.0) -> None:
-        import shutil
-        import tempfile
-        exe = shutil.which("claude")
-        if not exe:
-            raise RuntimeError("Commande `claude` introuvable (Claude Code n'est pas installé ?)")
-        self.cmd = [exe, "-p", "--model", modele, "--effort", effort,
-                    "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
-                    "--no-session-persistence", "--output-format", "json",
-                    "--system-prompt", SYSTEME]
-        self.dossier = tempfile.mkdtemp(prefix="radio-claude-")
-        self.n_echanges, self.delai_s = n_echanges, delai_s
+        import groq
+        self.groq = groq
+        if not os.environ.get("GROQ_API_KEY"):
+            sys.exit("Clé Groq absente : écrire GROQ_API_KEY=gsk_... dans .env (ou --dry pour s'en passer)")
+        self.client = groq.Groq(timeout=15.0, max_retries=1)
+        self.modele = modele
+        # Ces deux paramètres sont propres aux modèles à raisonnement gpt-oss.
+        self.options: dict = ({"reasoning_effort": effort, "include_reasoning": False}
+                              if modele.startswith("openai/gpt-oss") else {})
+        self.n_echanges = n_echanges
         self.historique: list[tuple[str, str]] = []
+        log.info("LLM : Groq, %s", modele)
 
-    def prompt(self, texte: str) -> str:
-        if not self.historique:
-            return texte
-        lignes = ["Échanges radio précédents :"]
-        for question, reponse in self.historique[-self.n_echanges:]:
-            lignes += [f"Correspondant : {question}", f"Toi : {reponse}"]
-        lignes += ["", f"Nouveau message du correspondant : {texte}"]
-        return "\n".join(lignes)
+    def messages(self, texte: str) -> list[dict]:
+        msgs = [{"role": "system", "content": SYSTEME}]
+        for question, reponse in self.historique:
+            msgs += [{"role": "user", "content": question}, {"role": "assistant", "content": reponse}]
+        return msgs + [{"role": "user", "content": texte}]
 
     def repondre(self, texte: str) -> str:
+        g = self.groq
         try:
-            # Le prompt passe par stdin : pas d'ambiguïté avec les options à arguments multiples.
-            proc = subprocess.run(self.cmd, input=self.prompt(texte), capture_output=True,
-                                  text=True, timeout=self.delai_s, cwd=self.dossier)
-        except subprocess.TimeoutExpired:
-            log.error("claude -p sans réponse après %.0f s", self.delai_s)
-            return "Claude ne répond pas, terminé."
-        try:
-            res = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            log.error("claude -p a échoué (code %d) : %s", proc.returncode,
-                      (proc.stderr or proc.stdout).strip()[:500])
-            return "Erreur côté Claude, terminé."
-        if res.get("is_error"):
-            log.error("claude -p : erreur %s : %s", res.get("api_error_status"),
-                      str(res.get("result"))[:500])
-            return "Erreur côté Claude, terminé."
-        if res.get("stop_reason") == "refusal":
-            log.warning("Refus (claude -p)")
-            return "Je ne peux pas répondre à ça, terminé."
-        reponse = nettoyer_reponse(str(res.get("result", "")))
+            rep = self.client.chat.completions.create(
+                model=self.modele, messages=self.messages(texte),
+                max_completion_tokens=1024, **self.options)
+        except g.AuthenticationError:
+            log.error("Clé API refusée (GROQ_API_KEY)")
+            return "Erreur d'authentification, terminé."
+        except g.RateLimitError as e:
+            log.error("Limite de débit Groq atteinte : %s", e.message)
+            return "Quota atteint, réessaie plus tard, terminé."
+        except g.APIStatusError as e:
+            log.error("Erreur API %s : %s", e.status_code, e.message)
+            return "Erreur du modèle, terminé."
+        except g.APIConnectionError as e:   # délai dépassé compris
+            log.error("Connexion à Groq impossible : %s", e)
+            return "Liaison avec le modèle perdue, terminé."
+
+        choix = rep.choices[0]
+        brut = (choix.message.content or "").strip()
+        if not brut:
+            log.warning("Réponse vide (fin : %s)", choix.finish_reason)
+            return "Je n'ai pas de réponse, terminé."
+        reponse = nettoyer_reponse(brut)
         self.historique.append((texte, reponse))
-        self.historique = self.historique[-self.n_echanges:]
-        log.debug("claude -p : %s ms au total, %s ms d'API", res.get("duration_ms"), res.get("duration_api_ms"))
+        self.historique = self.historique[-self.n_echanges:] if self.n_echanges > 0 else []
+        if rep.usage:
+            log.debug("Jetons : entrée %d, sortie %d", rep.usage.prompt_tokens, rep.usage.completion_tokens)
         return reponse
-
-
-def choisir_interlocuteur(args: argparse.Namespace) -> Interlocuteur | InterlocuteurClaudeCode:
-    backend = args.backend
-    if backend == "auto":
-        backend = "api" if (os.environ.get("ANTHROPIC_API_KEY")
-                            or os.environ.get("ANTHROPIC_AUTH_TOKEN")) else "claude-code"
-    log.info("Backend Claude : %s (%s, effort %s)", backend, args.model, args.effort)
-    if backend == "api":
-        return Interlocuteur(args.model, args.effort, args.historique)
-    return InterlocuteurClaudeCode(args.model, args.effort, args.historique)
 
 
 def nettoyer_reponse(texte: str) -> str:
@@ -695,10 +702,10 @@ class Station:
         self.callsign = sans_accents(args.callsign) if args.callsign else None
         self.vad, seuil = creer_detecteur(args)
         self.decoupeur = Decoupeur(seuil, args.silence_ms)
-        self.stt = Transcripteur(args.whisper, args.beam)
-        self.claude = self.tts = self.tx = None
+        self.assembleur = Assembleur(args.attente_fin)
+        self.llm = self.tts = self.tx = None
         if not args.dry:
-            self.claude = choisir_interlocuteur(args)
+            self.llm = Interlocuteur(args.model, args.effort, args.historique)   # échoue vite sans clé
             if not args.no_tx:
                 self.tts = Synthetiseur(Path(args.voice))
                 self.tx = Emetteur(peripherique(args.out_dev), args.gain, args.lead_ms,
@@ -706,6 +713,7 @@ class Station:
                                    Path(args.tx_wav) if args.tx_wav else None,
                                    sans_carte=args.source == "fichier" and args.out_dev is None)
                 self.tx.compression_db = args.compression
+        self.stt = Transcripteur(args.whisper, args.beam)
         self.journal = Path(args.journal) if args.journal else None
         self.n = 0
 
@@ -723,7 +731,8 @@ class Station:
         source = self.ouvrir_source()
         a = self.args
         detail = f"énergie > {a.seuil_db:.0f} dBFS" if a.vad_mode == "energie" else f"Silero > {a.vad:.2f}"
-        log.info("À l'écoute (parole : %s, fin après %d ms). Ctrl+C pour quitter.", detail, a.silence_ms)
+        fin = f"mot de fin « {a.mot_fin} »" if a.mot_fin else f"fin après {a.silence_ms} ms de silence"
+        log.info("À l'écoute (parole : %s, %s). Ctrl+C pour quitter.", detail, fin)
         reste = np.zeros(0, np.float32)
         try:
             for bloc in source.blocs():
@@ -732,10 +741,16 @@ class Station:
                     trame, reste = reste[:TRAME], reste[TRAME:]
                     audio = self.decoupeur.pousser(trame, self.vad(trame))
                     if audio is None:
+                        if not self.decoupeur.en_parole and self.assembleur.patienter():
+                            self.abandonner(f"« {a.mot_fin} » non entendu en {a.attente_fin:.0f} s")
+                        continue
+                    # L'écoute continue pendant la transcription : le message n'est peut-être pas fini.
+                    message = self.recevoir(Segment(audio, time.monotonic()))
+                    if message is None:
                         continue
                     source.muet.set()
                     try:
-                        self.traiter(Segment(audio, time.monotonic()))
+                        self.traiter(message)
                     finally:
                         if source.temps_reel:
                             time.sleep(self.args.guard)
@@ -747,35 +762,60 @@ class Station:
                     if source.temps_reel:
                         log.info("À l'écoute.")
                         break
+            if len(self.assembleur.audio):      # fin de fichier
+                self.abandonner(f"fin du flux sans « {a.mot_fin} »")
         finally:
             source.fermer()
 
-    def traiter(self, seg: Segment) -> None:
+    def enregistrer(self, audio: np.ndarray) -> None:
         self.n += 1
-        duree = len(seg.audio) / SR
         if self.args.save_audio:
             ecrire_wav(Path(self.args.save_audio) / f"rx_{time.strftime('%Y%m%d_%H%M%S')}_{self.n:03d}.wav",
-                       seg.audio, SR)
-        mesures: dict[str, float] = {"duree_audio_s": round(duree, 2)}
+                       audio, SR)
 
+    def abandonner(self, raison: str) -> None:
+        log.warning("Message abandonné (%s) : %s", raison, self.assembleur.texte or "rien de compréhensible")
+        self.enregistrer(self.assembleur.audio)
+        self.assembleur.vider()
+
+    def recevoir(self, seg: Segment) -> Optional[Message]:
+        """Ajoute un morceau au message en cours et le renvoie s'il est complet.
+
+        Tout l'audio accumulé est retranscrit à chaque morceau : Whisper se trompe
+        souvent sur un mot isolé, et le mot de fin arrive parfois seul."""
+        asm = self.assembleur
+        audio = asm.ajouter(seg.audio)
         t = time.monotonic()
-        texte = self.stt.transcrire(seg.audio)
-        mesures["stt_s"] = round(time.monotonic() - t, 3)
-        if not texte:
-            log.info("Rien de compréhensible (%.1f s d'audio, STT %.2f s)", duree, mesures["stt_s"])
-            return
+        texte = self.stt.transcrire(audio)
+        stt_s = round(time.monotonic() - t, 3)
+        if self.args.mot_fin:
+            texte, fini = detacher_fin(texte, self.args.mot_fin)
+            if not fini:
+                asm.texte = texte
+                log.info("Suite attendue : %s", texte or "(rien de compréhensible)")
+                return None
+        self.enregistrer(audio)
+        asm.vider()
+        duree = len(audio) / SR
+        if not re.search(r"\w", texte):
+            log.info("Message vide (%.1f s d'audio, STT %.2f s)", duree, stt_s)
+            return None
+        return Message(texte, seg.t_detection, {"duree_audio_s": round(duree, 2), "stt_s": stt_s})
+
+    def traiter(self, msg: Message) -> None:
+        texte, mesures = msg.texte, msg.mesures
         print(f"\n<< {texte}", flush=True)
 
         if self.callsign and self.callsign not in sans_accents(texte):
             log.info("Indicatif « %s » absent, pas de réponse", self.args.callsign)
             return
-        if self.claude is None:
-            log.info("STT %.2f s pour %.1f s d'audio", mesures["stt_s"], duree)
+        if self.llm is None:
+            log.info("STT %.2f s pour %.1f s d'audio", mesures["stt_s"], mesures["duree_audio_s"])
             return
 
         t = time.monotonic()
-        reponse = self.claude.repondre(texte)
-        mesures["claude_s"] = round(time.monotonic() - t, 3)
+        reponse = self.llm.repondre(texte)
+        mesures["llm_s"] = round(time.monotonic() - t, 3)
         print(f">> {reponse}", flush=True)
 
         if self.tts is not None and self.tx is not None:
@@ -785,7 +825,7 @@ class Station:
             mesures["tts_s"] = round(time.monotonic() - t, 3)
             # Fin de parole réelle = décision VAD moins le silence attendu.
             mesures["fin_parole_vers_emission_s"] = round(
-                time.monotonic() - seg.t_detection + self.args.silence_ms / 1000, 3)
+                time.monotonic() - msg.t_detection + self.args.silence_ms / 1000, 3)
             mesures["emission_s"] = round(len(signal) / self.tx.sr, 2)
             self.tx.emettre(signal)
 
@@ -795,7 +835,7 @@ class Station:
     def journaliser(self, texte: str, reponse: str, mesures: dict[str, float]) -> None:
         if not self.journal:
             return
-        ligne = {"horodatage": time.strftime("%Y-%m-%dT%H:%M:%S"), "backend": type(self.claude).__name__, "modele": self.args.model,
+        ligne = {"horodatage": time.strftime("%Y-%m-%dT%H:%M:%S"), "backend": "groq", "modele": self.args.model,
                  "texte": texte, "reponse": reponse, **mesures}
         with self.journal.open("a", encoding="utf-8") as f:
             f.write(json.dumps(ligne, ensure_ascii=False) + "\n")
@@ -858,13 +898,13 @@ def test_emission(args: argparse.Namespace) -> None:
 
 
 def analyser_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Talkie-walkie <-> Claude")
+    p = argparse.ArgumentParser(description="radio-bot : un LLM au bout du talkie-walkie")
     g = p.add_argument_group("modes")
     g.add_argument("--list-devices", action="store_true", help="liste les périphériques audio")
     g.add_argument("--test-tx", action="store_true", help="émet une phrase de test et quitte")
     g.add_argument("--vumetre", action="store_true", help="affiche le niveau d'entrée et le VAD en direct")
     g.add_argument("--dry", action="store_true", help="réception et transcription seules")
-    g.add_argument("--no-tx", action="store_true", help="Claude répond en texte, sans émission")
+    g.add_argument("--no-tx", action="store_true", help="réponse en texte, sans émission")
 
     g = p.add_argument_group("audio")
     g.add_argument("--source", choices=["audio", "sdr", "fichier"], default="audio")
@@ -881,7 +921,11 @@ def analyser_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="détection de parole : seuil d'énergie (radio avec squelch) ou Silero")
     g.add_argument("--seuil-db", type=float, default=-55.0, help="seuil d'énergie en dBFS (mode energie)")
     g.add_argument("--vad", type=float, default=0.5, help="seuil de parole Silero (0-1, mode silero)")
-    g.add_argument("--silence-ms", type=int, default=900, help="silence de fin de message")
+    g.add_argument("--silence-ms", type=int, default=900, help="silence qui clôt un morceau (ou le message, avec --mot-fin '')")
+    g.add_argument("--mot-fin", default="terminé",
+                   help="mot ou expression qui clôt le message ('' : un silence suffit)")
+    g.add_argument("--attente-fin", type=float, default=15.0,
+                   help="silence en s après lequel un message sans mot de fin est abandonné")
     g.add_argument("--guard", type=float, default=0.8, help="garde après émission, en s")
     g.add_argument("--lead-ms", type=int, default=300, help="durée du bip d'amorce VOX")
     g.add_argument("--pause-ms", type=int, default=150, help="pause entre bip et voix")
@@ -893,11 +937,9 @@ def analyser_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     g = p.add_argument_group("modèles")
     g.add_argument("--indicatif", help="indicatif radioamateur annoncé à chaque émission (ex. F4ABC)")
     g.add_argument("--callsign", help="ne répond que si ce mot est prononcé")
-    g.add_argument("--backend", choices=["auto", "api", "claude-code"], default="auto",
-                   help="api (clé ANTHROPIC_API_KEY) ou claude-code (abonnement, via `claude -p`) ;"
-                        " auto : api si une clé est définie")
-    g.add_argument("--model", default="claude-haiku-5-5")
-    g.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"])
+    g.add_argument("--model", default="openai/gpt-oss-120b", help="modèle Groq")
+    g.add_argument("--effort", default="low", choices=["low", "medium", "high"],
+                   help="effort de raisonnement (modèles gpt-oss)")
     g.add_argument("--historique", type=int, default=10, help="échanges gardés en mémoire")
     g.add_argument("--whisper", help="modèle faster-whisper (défaut : large-v3-turbo GPU, small CPU)")
     g.add_argument("--beam", type=int, help="beam size Whisper (défaut : 5 GPU, 1 CPU)")
@@ -910,9 +952,10 @@ def analyser_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main() -> None:
     args = analyser_args()
+    charger_env(ICI / ".env")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname).1s %(message)s", datefmt="%H:%M:%S")
-    for bruyant in ("httpx", "httpx2", "httpcore", "anthropic", "faster_whisper", "piper", "piper_tts"):
+    for bruyant in ("httpx", "httpx2", "httpcore", "groq", "faster_whisper", "piper", "piper_tts"):
         logging.getLogger(bruyant).setLevel(logging.WARNING)
     try:
         if args.list_devices:
